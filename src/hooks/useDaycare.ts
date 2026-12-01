@@ -52,11 +52,17 @@ export type AttendancePayload = {
 async function adjustPackageDaysUsed(packageId: string, delta: 1 | -1): Promise<void> {
   const { data: pkg, error: fetchErr } = await supabase
     .from("daycare_packages")
-    .select("days_used")
+    .select("days_used, status")
     .eq("id", packageId)
     .single();
 
   if (fetchErr) throw fetchErr;
+
+  if (delta > 0 && (pkg.status ?? "active") !== "active") {
+    throw new Error(
+      `This daycare package is ${pkg.status ?? "unavailable"} and cannot be used for new days.`,
+    );
+  }
 
   const newCount = Math.max(0, (pkg.days_used ?? 0) + delta);
 
@@ -444,28 +450,44 @@ export function useUpdateDaycarePackage() {
   });
 }
 
-// ── useDeleteDaycarePackage ──────────────────────────────────────────────────
-
-export function useDeleteDaycarePackage() {
+/** Admin/management: mark a package cancelled after its purchase invoice was voided. */
+export function useCancelDaycarePackage() {
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: async (packageId: string) => {
-      const { error: unlinkErr } = await supabase
-        .from("daycare_sessions")
-        .update({ package_id: null })
-        .eq("package_id", packageId);
-      if (unlinkErr) throw unlinkErr;
-
-      const { error: deleteErr } = await supabase
-        .from("daycare_packages")
-        .delete()
-        .eq("id", packageId);
-
-      if (deleteErr) throw deleteErr;
+    mutationFn: async ({
+      packageId,
+      reason,
+    }: {
+      packageId: string;
+      reason: string;
+    }) => {
+      const trimmed = reason.trim();
+      if (!trimmed) throw new Error("A cancellation reason is required.");
+      const { data, error } = await (supabase as unknown as {
+        rpc: (fn: string, args: Record<string, unknown>) => Promise<{ data: unknown; error: Error | null }>;
+      }).rpc("cancel_daycare_package", {
+        p_package_id: packageId,
+        p_reason: trimmed,
+      });
+      if (error) throw error;
+      return data as { ok?: boolean; already?: boolean; package_id?: string } | null;
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["daycare_packages"] });
+    },
+  });
+}
+
+// ── useDeleteDaycarePackage ──────────────────────────────────────────────────
+// Hard-disabled: shared DB trigger blocks deletes. Cancel after voiding the invoice.
+
+export function useDeleteDaycarePackage() {
+  return useMutation({
+    mutationFn: async (_packageId: string) => {
+      throw new Error(
+        "Daycare packages cannot be deleted. Cancel the package after voiding the invoice instead.",
+      );
     },
   });
 }

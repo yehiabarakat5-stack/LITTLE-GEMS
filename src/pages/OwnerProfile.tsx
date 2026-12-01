@@ -1428,6 +1428,7 @@ const OwnerProfilePage = () => {
                 const petName   = pets?.find((p) => p.id === pkg.pet_id)?.name ?? "Unknown Pet";
                 const remaining = pkg.total_days - pkg.days_used;
                 const pct       = Math.min(100, (pkg.days_used / Math.max(1, pkg.total_days)) * 100);
+                const isCancelled = (pkg as { status?: string | null }).status === "cancelled";
                 const isExhausted = remaining <= 0;
                 const creditColour = remaining <= 1
                   ? "text-red-600"
@@ -1445,7 +1446,7 @@ const OwnerProfilePage = () => {
                     key={pkg.id}
                     role="button"
                     tabIndex={0}
-                    className={`cursor-pointer transition-shadow hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${isExhausted ? "opacity-60" : ""}`}
+                    className={`cursor-pointer transition-shadow hover:shadow-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${isExhausted || isCancelled ? "opacity-60" : ""}`}
                     onClick={() =>
                       navigate(
                         `/daycare?tab=planner&ownerId=${id}&packageId=${pkg.id}`
@@ -1465,7 +1466,9 @@ const OwnerProfilePage = () => {
                         <div className="space-y-0.5 min-w-0">
                           <p className="font-semibold text-sm truncate">{petName}</p>
                           <div className="flex items-center gap-1.5">
-                            {isExhausted ? (
+                            {isCancelled ? (
+                              <Badge variant="outline" className="bg-red-50 text-red-700 border-red-200 text-[10px]">Cancelled</Badge>
+                            ) : isExhausted ? (
                               <Badge variant="outline" className="bg-red-50 text-red-700 border-red-200 text-[10px]">Exhausted</Badge>
                             ) : (
                               <Badge variant="outline" className="bg-emerald-50 text-emerald-700 border-emerald-200 text-[10px]">Active</Badge>

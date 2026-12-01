@@ -21,6 +21,9 @@ import {
   DAYCARE_HOURLY_UNIT_KEY,
 } from "@/lib/servicePricing";
 import { grandTotalFromNet, vatAmountFromNet, vatLineLabel } from "@/lib/vatConfig";
+import { isDaycarePackageCancelled } from "@/lib/daycarePackageStatus";
+import { packageIdsEligibleToCancel } from "@/lib/daycarePackageCancel";
+import { useAuth } from "@/contexts/AuthContext";
 import { useOwners, useOwner } from "@/hooks/useOwners";
 import { usePets } from "@/hooks/usePets";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -31,7 +34,7 @@ import {
   useAllDaycarePackages,
   useCreateDaycarePackage,
   useUpdateDaycarePackage,
-  useDeleteDaycarePackage,
+  useCancelDaycarePackage,
   useAddDaycareDay,
   useUpdateDaycareSession,
   useRescheduleDaycareSession,
@@ -80,6 +83,7 @@ import {
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -115,6 +119,7 @@ import {
   X,
   Loader2,
   AlertTriangle,
+  Ban,
   Package,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -991,6 +996,7 @@ function PlannerTab() {
   const getUsablePackagesForPet = useCallback((petId: string) => {
     return (packages ?? []).filter((pkg) => {
       if (pkg.pet_id !== petId) return false;
+      if ((pkg.status ?? "active") !== "active") return false;
       if ((pkg.days_used ?? 0) >= (pkg.total_days ?? 0)) return false;
       if (pkg.expiry_date && pkg.expiry_date < TODAY) return false;
       return true;
@@ -1742,11 +1748,17 @@ function PlannerTab() {
 
 // ── Packages tab: PackageCard ─────────────────────────────────────────────────
 
-function PackageCard({ pkg, onEdit, onDelete }: { pkg: PackageWithDetails; onEdit: (pkg: PackageWithDetails) => void; onDelete: (pkg: PackageWithDetails) => void }) {
+function PackageCard({ pkg, onEdit, onCancel, canCancel }: {
+  pkg: PackageWithDetails;
+  onEdit: (pkg: PackageWithDetails) => void;
+  onCancel?: (pkg: PackageWithDetails) => void;
+  canCancel?: boolean;
+}) {
   const [, setSearchParams] = useSearchParams();
   const remaining  = pkg.total_days - pkg.days_used;
   const pct        = Math.min(100, (pkg.days_used / Math.max(1, pkg.total_days)) * 100);
   const isExhausted = remaining <= 0;
+  const isCancelled = isDaycarePackageCancelled(pkg);
   const memberType  = (pkg.owners?.member_type ?? "standard") as MemberType;
 
   const openInPlanner = () => {
@@ -1764,7 +1776,7 @@ function PackageCard({ pkg, onEdit, onDelete }: { pkg: PackageWithDetails; onEdi
 
   return (
     <Card
-      className={`transition-shadow hover:shadow-md ${isExhausted ? "opacity-60" : ""}`}
+      className={`transition-shadow hover:shadow-md ${isExhausted || isCancelled ? "opacity-60" : ""}`}
     >
       <CardContent className="p-4 space-y-3">
         {/* Top row */}
@@ -1779,7 +1791,11 @@ function PackageCard({ pkg, onEdit, onDelete }: { pkg: PackageWithDetails; onEdi
               <Badge variant="outline" className={MEMBER_BADGE[memberType] ?? MEMBER_BADGE.standard}>
                 {memberType.charAt(0).toUpperCase() + memberType.slice(1)}
               </Badge>
-              {isExhausted ? (
+              {isCancelled ? (
+                <Badge variant="outline" className="bg-red-50 text-red-700 border-red-200 text-[10px]">
+                  Cancelled
+                </Badge>
+              ) : isExhausted ? (
                 <Badge variant="outline" className="bg-red-50 text-red-700 border-red-200 text-[10px]">
                   Exhausted
                 </Badge>
@@ -1818,26 +1834,30 @@ function PackageCard({ pkg, onEdit, onDelete }: { pkg: PackageWithDetails; onEdi
 
         {/* Action buttons */}
         <div className="flex items-center gap-2 pt-1">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="h-7 text-xs"
-            onClick={(e) => { e.stopPropagation(); onEdit(pkg); }}
-          >
-            <Pencil className="mr-1 h-3 w-3" />
-            Edit
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="h-7 text-xs text-destructive hover:text-destructive"
-            onClick={(e) => { e.stopPropagation(); onDelete(pkg); }}
-          >
-            <Trash2 className="mr-1 h-3 w-3" />
-            Delete
-          </Button>
+          {!isCancelled && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 text-xs"
+              onClick={(e) => { e.stopPropagation(); onEdit(pkg); }}
+            >
+              <Pencil className="mr-1 h-3 w-3" />
+              Edit
+            </Button>
+          )}
+          {!isCancelled && canCancel && onCancel ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-7 text-xs text-destructive hover:text-destructive"
+              onClick={(e) => { e.stopPropagation(); onCancel(pkg); }}
+            >
+              <Ban className="mr-1 h-3 w-3" />
+              Cancel package
+            </Button>
+          ) : null}
         </div>
       </CardContent>
     </Card>
@@ -2616,16 +2636,33 @@ function packageMatchesSearch(pkg: PackageWithDetails, query: string): boolean {
 }
 
 function PackagesTab() {
+  const { user } = useAuth();
   const [filter, setFilter] = useState<PkgFilter>("all");
   const [tierFilter, setTierFilter] = useState<TierFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [sheetOpen, setSheetOpen] = useState(false);
   const [editPkg, setEditPkg] = useState<PackageWithDetails | null>(null);
-  const [deletePkg, setDeletePkg] = useState<PackageWithDetails | null>(null);
+  const [cancelPkg, setCancelPkg] = useState<PackageWithDetails | null>(null);
+  const [cancelReason, setCancelReason] = useState("");
 
   const { data: packages, isLoading } = useAllDaycarePackages();
   const updatePackage = useUpdateDaycarePackage();
-  const deletePackage = useDeleteDaycarePackage();
+  const cancelPackage = useCancelDaycarePackage();
+  const { data: myStaff } = useQuery({
+    queryKey: ["my_staff_role_daycare", user?.email ?? ""],
+    enabled: !!user?.email,
+    queryFn: async () => {
+      const { data, error } = await supabase.from("staff").select("role").eq("email", user!.email!).maybeSingle();
+      if (error) throw error;
+      return data as { role: string } | null;
+    },
+  });
+  const isManager = myStaff?.role === "admin" || myStaff?.role === "management";
+  const { data: cancelEligibleIds } = useQuery({
+    queryKey: ["daycare_packages_cancel_eligible", (packages ?? []).map((p) => p.id).join(",")],
+    enabled: isManager && (packages?.length ?? 0) > 0,
+    queryFn: () => packageIdsEligibleToCancel((packages ?? []) as Parameters<typeof packageIdsEligibleToCancel>[0]),
+  });
 
   const [editForm, setEditForm] = useState({ total_days: 0, price_paid: "", expiry_date: "", notes: "", pickup_included: false, dropoff_included: false });
 
@@ -2660,15 +2697,24 @@ function PackagesTab() {
     );
   };
 
-  const handleDelete = () => {
-    if (!deletePkg) return;
-    deletePackage.mutate(deletePkg.id, {
-      onSuccess: () => {
-        toast.success("Package deleted");
-        setDeletePkg(null);
+  const handleCancelPackage = () => {
+    if (!cancelPkg) return;
+    const reason = cancelReason.trim();
+    if (!reason) {
+      toast.error("A cancellation reason is required");
+      return;
+    }
+    cancelPackage.mutate(
+      { packageId: cancelPkg.id, reason },
+      {
+        onSuccess: () => {
+          toast.success("Package cancelled");
+          setCancelPkg(null);
+          setCancelReason("");
+        },
+        onError: (err) => toast.error(`Cancel failed: ${(err as Error).message}`),
       },
-      onError: (err) => toast.error(`Delete failed: ${(err as Error).message}`),
-    });
+    );
   };
 
   const filtered = useMemo(() => {
@@ -2745,7 +2791,7 @@ function PackagesTab() {
         </div>
       ) : (
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-          {filtered.map(pkg => <PackageCard key={pkg.id} pkg={pkg} onEdit={openEdit} onDelete={setDeletePkg} />)}
+          {filtered.map(pkg => <PackageCard key={pkg.id} pkg={pkg} onEdit={openEdit} onCancel={setCancelPkg} canCancel={!!isManager && !isDaycarePackageCancelled(pkg) && !!cancelEligibleIds?.has(pkg.id)} />)}
         </div>
       )}
 
@@ -2821,29 +2867,57 @@ function PackagesTab() {
         </DialogContent>
       </Dialog>
 
-      {/* Delete Package Dialog */}
-      <AlertDialog open={!!deletePkg} onOpenChange={(o) => { if (!o) setDeletePkg(null); }}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete Package</AlertDialogTitle>
-            <AlertDialogDescription>
-              This permanently deletes the package. Linked session history is kept but will no
-              longer reference this package.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel onClick={() => setDeletePkg(null)}>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-              disabled={deletePackage.isPending}
-              onClick={(e) => { e.preventDefault(); handleDelete(); }}
+      {/* Cancel Package Dialog */}
+      <Dialog
+        open={!!cancelPkg}
+        onOpenChange={(o) => {
+          if (!o) {
+            setCancelPkg(null);
+            setCancelReason("");
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Cancel package?</DialogTitle>
+            <DialogDescription>
+              Marks this package cancelled so it cannot be used for check-in. Only available when the
+              purchase invoice is voided or cancelled. A reason is required.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-2 py-2">
+            <Label htmlFor="cancel-package-reason">Reason</Label>
+            <Textarea
+              id="cancel-package-reason"
+              value={cancelReason}
+              onChange={(e) => setCancelReason(e.target.value)}
+              placeholder="e.g. Purchase invoice voided — sold in error"
+              rows={3}
+            />
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                setCancelPkg(null);
+                setCancelReason("");
+              }}
             >
-              {deletePackage.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
-              Delete
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+              Keep package
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              disabled={cancelPackage.isPending || !cancelReason.trim()}
+              onClick={handleCancelPackage}
+            >
+              {cancelPackage.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+              Cancel package
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
